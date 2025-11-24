@@ -388,16 +388,24 @@ class Block(PointModule):
 
 
 class GridPooling(PointModule):
+    """
+    网格池化模块: 通过将点云划分到网格中并聚合每个网格内的点来进行降采样
+    
+    核心思想:
+    1. 将3D空间划分为规则网格
+    2. 将落在同一网格中的点聚合成一个点
+    3. 实现点云的下采样,同时保留重要的空间信息
+    """
     def __init__(
         self,
-        in_channels,
-        out_channels,
-        stride=2,
-        norm_layer=None,
-        act_layer=None,
-        reduce="max",
-        shuffle_orders=True,
-        traceable=True,  # record parent and cluster
+        in_channels,      # 输入特征维度
+        out_channels,     # 输出特征维度
+        stride=2,         # 池化步长,控制降采样率(stride=2表示每个维度缩小2倍,总点数约为1/8)
+        norm_layer=None,  # 归一化层(如LayerNorm)
+        act_layer=None,   # 激活函数层(如GELU)
+        reduce="max",     # 特征聚合方式: "max"(最大池化), "mean"(平均池化), "sum", "min"
+        shuffle_orders=True,     # 是否打乱序列化顺序,用于数据增强
+        traceable=True,          # 是否记录池化的逆映射关系,用于上采样时恢复
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -409,81 +417,142 @@ class GridPooling(PointModule):
         self.shuffle_orders = shuffle_orders
         self.traceable = traceable
 
+        # 线性投影层: 将输入特征维度映射到输出特征维度
         self.proj = nn.Linear(in_channels, out_channels)
+        # 可选的归一化层
         if norm_layer is not None:
             self.norm = PointSequential(norm_layer(out_channels))
+        # 可选的激活函数层
         if act_layer is not None:
             self.act = PointSequential(act_layer())
 
     def forward(self, point: Point):
+        # ============ 步骤1: 获取或计算网格坐标 ============
+        # 网格坐标用于确定每个点属于哪个网格单元
         if "grid_coord" in point.keys():
+            # 如果已经有网格坐标,直接使用
             grid_coord = point.grid_coord
         elif {"coord", "grid_size"}.issubset(point.keys()):
+            # 否则根据实际坐标和网格大小计算网格坐标
+            # 公式: grid_coord = floor((coord - coord_min) / grid_size)
+            # 先归一化到原点,再除以网格大小并向下取整
             grid_coord = torch.div(
-                point.coord - point.coord.min(0)[0],
-                point.grid_size,
-                rounding_mode="trunc",
+                point.coord - point.coord.min(0)[0],  # 归一化到从0开始
+                point.grid_size,                       # 除以网格大小
+                rounding_mode="trunc",                 # 向下取整
             ).int()
         else:
             raise AssertionError(
                 "[gird_coord] or [coord, grid_size] should be include in the Point"
             )
+        print(f"[GridPooling] pool with stride {self.stride}, from {point.coord.shape[0]} points, grid_size: {point.get('grid_size', 'N/A')}")
+        # ============ 步骤2: 根据stride对网格坐标进行降采样 ============
+        # 例如: stride=2时,原来的(0,0,0)和(1,1,1)都会映射到(0,0,0)
         grid_coord = torch.div(grid_coord, self.stride, rounding_mode="trunc")
+        
+        # ============ 步骤3: 将batch信息编码到网格坐标中 ============
+        # 使用位运算将batch_id存储在高48位,确保不同batch的点不会混淆
+        # 格式: [batch_id(高16位) | z(16位) | y(16位) | x(16位)]
         grid_coord = grid_coord | point.batch.view(-1, 1) << 48
+        
+        # ============ 步骤4: 对网格坐标去重,找出唯一的网格单元 ============
+        # grid_coord: 去重后的唯一网格坐标 (N_pooled, 3)
+        # cluster: 每个原始点属于哪个网格单元的索引 (N_original,)
+        # counts: 每个网格单元包含多少个原始点 (N_pooled,)
         grid_coord, cluster, counts = torch.unique(
             grid_coord,
-            sorted=True,
-            return_inverse=True,
-            return_counts=True,
+            sorted=True,              # 排序结果
+            return_inverse=True,      # 返回原始点到唯一值的映射
+            return_counts=True,       # 返回每个唯一值出现的次数
             dim=0,
         )
+        
+        # ============ 步骤5: 解码网格坐标,移除batch信息 ============
+        # 提取低48位,恢复纯粹的空间网格坐标
         grid_coord = grid_coord & ((1 << 48) - 1)
-        # indices of point sorted by cluster, for torch_scatter.segment_csr
+
+        # ============ 步骤6: 准备聚合操作所需的索引 ============
+        # indices: 按cluster排序后的原始点索引,相同cluster的点会连续排列
+        # 这是segment_csr操作的要求
         _, indices = torch.sort(cluster)
-        # index pointer for sorted point, for torch_scatter.segment_csr
+        
+        # idx_ptr: CSR格式的指针数组,标记每个cluster的起始位置
+        # 例如: [0, 3, 7, 10] 表示cluster0包含点0-2, cluster1包含点3-6, cluster2包含点7-9
         idx_ptr = torch.cat([counts.new_zeros(1), torch.cumsum(counts, dim=0)])
-        # head_indices of each cluster, for reduce attr e.g. code, batch
+        
+        # head_indices: 每个cluster中第一个点的原始索引
+        # 用于提取那些不需要聚合的属性(如batch_id)
         head_indices = indices[idx_ptr[:-1]]
+        
+        # ============ 步骤7: 聚合特征和坐标 ============
         point_dict = Dict(
+            # 特征聚合: 先投影到新维度,再按cluster聚合
+            # segment_csr按照idx_ptr指定的分段,对排序后的特征进行聚合
             feat=torch_scatter.segment_csr(
                 self.proj(point.feat)[indices], idx_ptr, reduce=self.reduce
             ),
+            # 坐标聚合: 使用均值聚合,得到网格中心的近似位置
             coord=torch_scatter.segment_csr(
                 point.coord[indices], idx_ptr, reduce="mean"
             ),
+            # 池化后的网格坐标
             grid_coord=grid_coord,
+            # batch信息: 直接取每个cluster的第一个点的batch_id
             batch=point.batch[head_indices],
         )
+        
+        # ============ 步骤8: 处理可选属性 ============
+        # 如果原始点包含这些属性,也需要相应地聚合或传递
+        
+        # 原始坐标(未归一化): 用均值聚合
         if "origin_coord" in point.keys():
             point_dict["origin_coord"] = torch_scatter.segment_csr(
                 point.origin_coord[indices], idx_ptr, reduce="mean"
             )
+        # 条件信息: 直接传递(全局属性)
         if "condition" in point.keys():
             point_dict["condition"] = point.condition
+        # 上下文信息: 直接传递(全局属性)
         if "context" in point.keys():
             point_dict["context"] = point.context
+        # 名称: 直接传递(全局属性)
         if "name" in point.keys():
             point_dict["name"] = point.name
+        # 数据集划分标记: 直接传递(全局属性)
         if "split" in point.keys():
             point_dict["split"] = point.split
+        # 颜色信息: 用均值聚合
         if "color" in point.keys():
             point_dict["color"] = torch_scatter.segment_csr(
                 point.color[indices], idx_ptr, reduce="mean"
             )
+        # 网格大小: 随stride成比例增大
         if "grid_size" in point.keys():
             point_dict["grid_size"] = point.grid_size * self.stride
 
+        # ============ 步骤9: 保存反向映射信息(用于上采样) ============
         if self.traceable:
+            # pooling_inverse: 原始点到池化点的映射关系
             point_dict["pooling_inverse"] = cluster
+            # pooling_parent: 保存原始点的完整信息
             point_dict["pooling_parent"] = point
-        order = point.order
+        
+        # ============ 步骤10: 创建新的Point对象并应用后处理 ============
+        order = point.order  # 保存序列化顺序
         point = Point(point_dict)
+        
+        # 应用归一化
         if self.norm is not None:
             point = self.norm(point)
+        # 应用激活函数
         if self.act is not None:
             point = self.act(point)
+        
+        # 重新序列化: 为后续的attention操作准备序列化索引
         point.serialization(order=order, shuffle_orders=self.shuffle_orders)
+        # 稀疏化: 构建稀疏卷积所需的数据结构
         point.sparsify()
+        
         return point
 
 
@@ -596,7 +665,7 @@ class PointTransformerV3(PointModule, PyTorchModelHubMixin):
         freeze_encoder=False,
     ):
         super().__init__()
-        self.num_stages = len(enc_depths)
+        self.num_stages = len(enc_depths)  # 5 stages for encoder
         self.order = [order] if isinstance(order, str) else order
         self.enc_mode = enc_mode
         self.shuffle_orders = shuffle_orders
@@ -750,6 +819,10 @@ class PointTransformerV3(PointModule, PyTorchModelHubMixin):
         point.sparsify()
 
         point = self.enc(point)
+        # log all scale features
+        for k, v in point.items():
+            print(f"[Encoder Output] {k}: {type(v)}, shape={v.shape if isinstance(v, torch.Tensor) else 'N/A'}")
+        print(f"sparse_conv_feat: {point['sparse_conv_feat'].features.shape}")
         if not self.enc_mode:
             point = self.dec(point)
         return point
@@ -789,6 +862,7 @@ def load(
         return ckpt
 
     model = PointTransformerV3(**ckpt["config"])
+    print(f"[Load] PointTransformerV3 model with config: {ckpt['config']}")
     model.load_state_dict(ckpt["state_dict"])
     n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model params: {n_parameters / 1e6:.2f}M")

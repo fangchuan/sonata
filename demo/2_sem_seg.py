@@ -131,15 +131,16 @@ if __name__ == "__main__":
     # set random seed
     sonata.utils.set_seed(24525867)
     # Load model
+    ckpt_filepath = './checkpoints/sonata.pth'
     if flash_attn is not None:
-        model = sonata.load("sonata", repo_id="facebook/sonata").cuda()
+        model = sonata.load(ckpt_filepath, repo_id="facebook/sonata").cuda()
     else:
         custom_config = dict(
             enc_patch_size=[1024 for _ in range(5)],  # reduce patch size if necessary
             enable_flash=False,
         )
         model = sonata.load(
-            "sonata", repo_id="facebook/sonata", custom_config=custom_config
+            ckpt_filepath, repo_id="facebook/sonata", custom_config=custom_config
         ).cuda()
     # Load linear probing seg head
     ckpt = sonata.load(
@@ -150,7 +151,8 @@ if __name__ == "__main__":
     # Load default data transform pipeline
     transform = sonata.transform.default()
     # Load data
-    point = sonata.data.load("sample1")
+    demo_data_filepath = "./data/sample1.npz"
+    point = sonata.data.load(demo_data_filepath)
     point.pop("segment200")
     segment = point.pop("segment20")
     point["segment"] = segment  # two kinds of segment exist in ScanNet, only use one
@@ -181,5 +183,5 @@ if __name__ == "__main__":
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(point.coord.cpu().detach().numpy())
     pcd.colors = o3d.utility.Vector3dVector(color / 255)
-    o3d.visualization.draw_geometries([pcd])
-    # o3d.io.write_point_cloud("sem_seg.ply", pcd)
+    # o3d.visualization.draw_geometries([pcd])
+    o3d.io.write_point_cloud("sem_seg.ply", pcd)

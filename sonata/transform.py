@@ -810,18 +810,32 @@ class ElasticDistortion(object):
 
 @TRANSFORMS.register_module()
 class GridSample(object):
+    """
+    网格采样模块: 通过体素化(voxelization)对点云进行降采样
+    
+    核心思想:
+    1. 将连续的3D空间划分为规则的体素网格(voxel grid)
+    2. 将点云坐标映射到网格坐标
+    3. 对于落入同一网格的多个点，只保留其中一个代表点
+    4. 通过哈希表高效地处理网格坐标的去重
+    
+    与GridPooling的区别:
+    - GridSample: 数据预处理阶段，numpy实现，用于降采样原始点云
+    - GridPooling: 网络层，PyTorch实现，用于特征降采样和聚合
+    """
     def __init__(
         self,
-        grid_size=0.05,
-        hash_type="fnv",
-        mode="train",
-        return_inverse=False,
-        return_grid_coord=False,
-        return_min_coord=False,
-        return_displacement=False,
-        project_displacement=False,
+        grid_size=0.05,              # 体素网格大小(单位通常是米)，决定降采样粒度
+        hash_type="fnv",              # 哈希函数类型: "fnv"(快速) 或 "ravel"(顺序编码)
+        mode="train",                 # 模式: "train"(随机采样) 或 "test"(多次采样生成多个副本)
+        return_inverse=False,         # 是否返回原始点到采样点的映射关系
+        return_grid_coord=False,      # 是否返回网格坐标
+        return_min_coord=False,       # 是否返回最小坐标(用于坐标归一化)
+        return_displacement=False,    # 是否返回点到网格中心的位移(精细位置信息)
+        project_displacement=False,   # 是否将位移投影到法向量方向(1D位移)
     ):
         self.grid_size = grid_size
+        # 选择哈希函数: FNV哈希更快，ravel哈希保持空间顺序
         self.hash = self.fnv_hash_vec if hash_type == "fnv" else self.ravel_hash_vec
         assert mode in ["train", "test"]
         self.mode = mode
@@ -833,58 +847,128 @@ class GridSample(object):
 
     def __call__(self, data_dict):
         assert "coord" in data_dict.keys()
+        
+        # ============ 步骤1: 坐标归一化和网格化 ============
+        # 将实际坐标除以网格大小，得到缩放后的坐标
+        # 例如: grid_size=0.05m, coord=1.23m -> scaled_coord=24.6
         scaled_coord = data_dict["coord"] / np.array(self.grid_size)
+        
+        # 向下取整得到网格坐标(整数坐标)
+        # 例如: scaled_coord=24.6 -> grid_coord=24
         grid_coord = np.floor(scaled_coord).astype(int)
+        
+        # ============ 步骤2: 坐标归一化到原点 ============
+        # 找到最小的网格坐标，作为参考原点
         min_coord = grid_coord.min(0)
+        
+        # 将所有网格坐标平移，使最小坐标为(0,0,0)
+        # 这样可以减小数值范围，提高哈希效率和数值稳定性
         grid_coord -= min_coord
         scaled_coord -= min_coord
+        
+        # 将最小网格坐标转换回实际空间坐标系
         min_coord = min_coord * np.array(self.grid_size)
+        
+        # ============ 步骤3: 网格坐标哈希 ============
+        # 将3D网格坐标(x,y,z)映射到1D哈希值
+        # 目的: 快速识别和去重相同的网格单元
         key = self.hash(grid_coord)
+        
+        # ============ 步骤4: 按哈希值排序 ============
+        # 将点按哈希值排序，使相同网格的点聚集在一起
         idx_sort = np.argsort(key)
         key_sort = key[idx_sort]
+        
+        # ============ 步骤5: 找出唯一的网格单元 ============
+        # unique: 去重后的唯一哈希值(不需要保存)
+        # inverse: 每个排序后的点对应的唯一网格索引 (N_sorted,)
+        # count: 每个唯一网格包含的点数 (N_unique,)
         _, inverse, count = np.unique(key_sort, return_inverse=True, return_counts=True)
-        if self.mode == "train":  # train mode
-            idx_select = (
-                np.cumsum(np.insert(count, 0, 0)[0:-1])
-                + np.random.randint(0, count.max(), count.size) % count
-            )
+        
+        if self.mode == "train":  # 训练模式: 每个网格随机选择一个点
+            # ============ 步骤6: 训练模式采样 ============
+            # 为每个唯一网格随机选择一个代表点
+            
+            # cumsum计算每个网格的起始位置
+            # insert(count, 0, 0)[0:-1] 生成: [0, count[0], count[0]+count[1], ...]
+            # 表示每个网格在排序数组中的起始索引
+            start_indices = np.cumsum(np.insert(count, 0, 0)[0:-1])
+            
+            # 为每个网格生成一个随机偏移量(0 到 count-1)
+            # 使用 % count 确保偏移量不超过该网格的点数
+            random_offsets = np.random.randint(0, count.max(), count.size) % count
+            
+            # 最终选择的索引 = 起始位置 + 随机偏移
+            idx_select = start_indices + random_offsets
             idx_unique = idx_sort[idx_select]
+            
+            # ============ 步骤7: 处理标注点(ScanNet数据集特殊处理) ============
             if "sampled_index" in data_dict:
-                # for ScanNet data efficient, we need to make sure labeled point is sampled.
+                # 确保有标注的点一定被保留(用于半监督学习)
                 idx_unique = np.unique(
                     np.append(idx_unique, data_dict["sampled_index"])
                 )
+                # 更新标注点在新数组中的索引
                 mask = np.zeros_like(data_dict["segment"]).astype(bool)
                 mask[data_dict["sampled_index"]] = True
                 data_dict["sampled_index"] = np.where(mask[idx_unique])[0]
+            
+            # ============ 步骤8: 应用索引，提取选中的点 ============
             data_dict = index_operator(data_dict, idx_unique)
+            
+            # ============ 步骤9: 添加可选的返回信息 ============
             if self.return_inverse:
+                # 返回原始点到采样点的映射
+                # inverse[i] 表示第i个原始点对应的采样点索引
                 data_dict["inverse"] = np.zeros_like(inverse)
                 data_dict["inverse"][idx_sort] = inverse
+            
             if self.return_grid_coord:
+                # 返回网格坐标(用于后续的网络处理)
                 data_dict["grid_coord"] = grid_coord[idx_unique]
                 data_dict["index_valid_keys"].append("grid_coord")
+            
             if self.return_min_coord:
+                # 返回最小坐标(用于恢复原始坐标系)
                 data_dict["min_coord"] = min_coord.reshape([1, 3])
+            
             if self.return_displacement:
+                # 计算点相对于网格中心的位移
+                # scaled_coord - grid_coord 得到 [0, 1) 的小数部分
+                # 减去0.5使其变为 [-0.5, 0.5)，表示相对于网格中心的偏移
                 displacement = (
                     scaled_coord - grid_coord - 0.5
                 )  # [0, 1] -> [-0.5, 0.5] displacement to center
+                
                 if self.project_displacement:
+                    # 将3D位移投影到法向量方向，得到1D标量位移
+                    # 用于某些任务(如表面重建)保留法向距离信息
                     displacement = np.sum(
                         displacement * data_dict["normal"], axis=-1, keepdims=True
                     )
                 data_dict["displacement"] = displacement[idx_unique]
                 data_dict["index_valid_keys"].append("displacement")
+            
             return data_dict
 
-        elif self.mode == "test":  # test mode
+        elif self.mode == "test":  # 测试模式: 生成多个采样副本
+            # ============ 测试模式: 多次采样增强鲁棒性 ============
+            # 对于每个网格，如果包含多个点，则生成多个数据副本
+            # 每个副本从该网格中选择不同的点
+            # 这样可以在推理时进行集成(ensemble)，提高准确性
+            
             data_part_list = []
+            # 最多生成 count.max() 个副本(等于最密集网格的点数)
             for i in range(count.max()):
+                # 为每个网格选择第i个点(如果该网格点数不足i+1，则循环选择)
                 idx_select = np.cumsum(np.insert(count, 0, 0)[0:-1]) + i % count
                 idx_part = idx_sort[idx_select]
+                
+                # 复制数据字典并提取选中的点
                 data_part = index_operator(data_dict, idx_part, duplicate=True)
                 data_part["index"] = idx_part
+                
+                # 添加与训练模式相同的可选信息
                 if self.return_inverse:
                     data_part["inverse"] = np.zeros_like(inverse)
                     data_part["inverse"][idx_sort] = inverse
@@ -911,16 +995,29 @@ class GridSample(object):
     @staticmethod
     def ravel_hash_vec(arr):
         """
-        Ravel the coordinates after subtracting the min coordinates.
+        Ravel哈希: 将3D网格坐标展开为1D索引
+        
+        原理: 类似于多维数组的线性化(row-major或column-major)
+        公式: hash = x + y*X_max + z*X_max*Y_max (Fortran风格，列优先)
+        
+        优点: 保持空间局部性，相邻的3D坐标得到相邻的哈希值
+        缺点: 对于稀疏点云，可能产生很大的哈希值
+        
+        参数:
+            arr: 网格坐标数组 (N, 3)
+        返回:
+            keys: 哈希值数组 (N,)
         """
         assert arr.ndim == 2
         arr = arr.copy()
+        # 归一化到原点，确保所有坐标非负
         arr -= arr.min(0)
         arr = arr.astype(np.uint64, copy=False)
+        # 计算每个维度的最大值+1(作为进制基数)
         arr_max = arr.max(0).astype(np.uint64) + 1
 
         keys = np.zeros(arr.shape[0], dtype=np.uint64)
-        # Fortran style indexing
+        # Fortran风格索引(列优先): x + y*X + z*X*Y
         for j in range(arr.shape[1] - 1):
             keys += arr[:, j]
             keys *= arr_max[j + 1]
@@ -930,15 +1027,33 @@ class GridSample(object):
     @staticmethod
     def fnv_hash_vec(arr):
         """
-        FNV64-1A
+        FNV-1a哈希: 快速的非加密哈希函数
+        
+        原理: Fowler-Noll-Vo哈希算法
+        - 从一个固定的初始值(offset basis)开始
+        - 对每个维度: hash = (hash XOR coordinate) * prime
+        
+        优点: 
+        - 计算速度快
+        - 哈希值分布均匀，冲突少
+        - 不受坐标数值大小影响
+        缺点:
+        - 不保持空间局部性
+        
+        参数:
+            arr: 网格坐标数组 (N, 3)
+        返回:
+            hashed_arr: 哈希值数组 (N,)
         """
         assert arr.ndim == 2
         # Floor first for negative coordinates
         arr = arr.copy()
         arr = arr.astype(np.uint64, copy=False)
+        # FNV-1a 64位初始偏移基数
         hashed_arr = np.uint64(14695981039346656037) * np.ones(
             arr.shape[0], dtype=np.uint64
         )
+        # FNV-1a 64位质数: 1099511628211
         for j in range(arr.shape[1]):
             hashed_arr *= np.uint64(1099511628211)
             hashed_arr = np.bitwise_xor(hashed_arr, arr[:, j])

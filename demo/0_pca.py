@@ -40,9 +40,11 @@ if __name__ == "__main__":
     # (random seed affect pca color, yet change random seed need manual adjustment kmeans)
     # (the pca prevent in paper is with another version of cuda and pytorch environment)
     sonata.utils.set_seed(53124)
+    
     # Load model
+    ckpt_filepath = './checkpoints/sonata.pth'
     if flash_attn is not None:
-        model = sonata.load("sonata", repo_id="facebook/sonata").cuda()
+        model = sonata.load(ckpt_filepath, repo_id="facebook/sonata").cuda()
     else:
         custom_config = dict(
             enc_patch_size=[1024 for _ in range(5)],  # reduce patch size if necessary
@@ -54,38 +56,47 @@ if __name__ == "__main__":
     # Load default data transform pipeline
     transform = sonata.transform.default()
     # Load data
-    point = sonata.data.load("sample1")
+    demo_data_filepath = "./data/sample1.npz"
+    point = sonata.data.load(demo_data_filepath)
     point.pop("segment200")
     segment = point.pop("segment20")
     point["segment"] = segment  # two kinds of segment exist in ScanNet, only use one
     original_coord = point["coord"].copy()
+    print(f"Input point cloud has {point['coord'].shape[0]} points.")
     point = transform(point)
 
     with torch.inference_mode():
         for key in point.keys():
             if isinstance(point[key], torch.Tensor):
+                # print(f"Move {key} to cuda ...")
                 point[key] = point[key].cuda(non_blocking=True)
+            print(f"{key}: {point[key].shape if isinstance(point[key], torch.Tensor) else point[key]}")
         # model forward:
         point = model(point)
         # upcast point feature
         # Point is a structure contains all the information during forward
+        downsample_times = 0
         for _ in range(2):
             assert "pooling_parent" in point.keys()
             assert "pooling_inverse" in point.keys()
             parent = point.pop("pooling_parent")
             inverse = point.pop("pooling_inverse")
+            print(f"Round {downsample_times} Upcast parent feature : {parent.feat.shape} with child feature {point.feat.shape} == {torch.cat([parent.feat, point.feat[inverse]], dim=-1).shape}")
+            downsample_times += 1
             parent.feat = torch.cat([parent.feat, point.feat[inverse]], dim=-1)
             point = parent
         while "pooling_parent" in point.keys():
             assert "pooling_inverse" in point.keys()
             parent = point.pop("pooling_parent")
             inverse = point.pop("pooling_inverse")
+            print(f"Upcast parent feature : {parent.feat.shape} with child feature {point.feat.shape} == {parent.feat.shape}")
             parent.feat = point.feat[inverse]
             point = parent
 
         # here point is down-sampled by GridSampling in default transform pipeline
         # feature of point cloud in original scale can be acquired by:
         _ = point.feat[point.inverse]
+        print(f"Finally upcasted to original scale with {point.feat[point.inverse].shape} feature.")
 
         # PCA
         pca_color = get_pca_color(point.feat, brightness=1.2, center=True)
@@ -96,11 +107,12 @@ if __name__ == "__main__":
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(original_coord)
     pcd.colors = o3d.utility.Vector3dVector(original_pca_color.cpu().detach().numpy())
-    o3d.visualization.draw_geometries([pcd])
+    # o3d.visualization.draw_geometries([pcd])
+    o3d.io.write_point_cloud("pca_original.ply", pcd)
     # or
     # o3d.visualization.draw_plotly([pcd])
 
-    # pcd = o3d.geometry.PointCloud()
-    # pcd.points = o3d.utility.Vector3dVector(point.coord.cpu().detach().numpy())
-    # pcd.colors = o3d.utility.Vector3dVector(pca_color_.cpu().detach().numpy())
-    # o3d.io.write_point_cloud("pca.ply", pcd)
+    pcd = o3d.geometry.PointCloud()
+    pcd.points = o3d.utility.Vector3dVector(point.coord.cpu().detach().numpy())
+    pcd.colors = o3d.utility.Vector3dVector(pca_color.cpu().detach().numpy())
+    o3d.io.write_point_cloud("pca.ply", pcd)
